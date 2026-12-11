@@ -31,6 +31,12 @@ import tools.jackson.databind.json.JsonMapper;
 class ToolsOnlyAndAgentsTest extends ServerTestSupport {
 
     private static final JsonMapper JSON = JsonMapper.builder().build();
+    private static final String CREDENTIAL = PAT;
+    private static final String TOOL = "get_issue";
+    private static final Map<String, Object> ARGUMENTS = Map.of("issueKey", "ABC-1");
+    private static final String ARGUMENTS_JSON = "{\"issueKey\":\"ABC-1\"}";
+    private static final String SUCCESS = "\"key\":\"ABC-1\"";
+    private static final String CREDENTIAL_TYPE_HEADER = "user-secret";
     private static final String AGENT_CLIENT = "agent-reports";
     private static final String AGENT_SUB = "3b0f6c52-8f3e-4f0e-b6a2-5d5a1f0e9c11";
 
@@ -74,33 +80,33 @@ class ToolsOnlyAndAgentsTest extends ServerTestSupport {
         }
         String uri = "jira://issue/ABC-1";
         HttpResponse<String> read = post("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"resources/read\",\"params\":{\"uri\":\"" + uri + "\"}}",
-                editorToken().extraClaim("resource", uri).mint().headers(), session);
+                callerToken().extraClaim("resource", uri).mint().headers(), session);
         assertThat(read.body()).contains("\"code\":-32601");
-        assertThat(BACKEND.authorizations()).isEmpty();
+        assertThat(backendRequests()).isEmpty();
     }
 
     @Test
     void anAgentCallsOnlyFromTheClientsListedForAgents() {
         GATEWAY.policyData().allowedAgentClients(AGENT_CLIENT).push();
 
-        McpSchema.CallToolResult listedAgent = getIssue(token -> token.client(AGENT_CLIENT)
+        McpSchema.CallToolResult listedAgent = callTool(token -> token.client(AGENT_CLIENT)
                 .username("service-account-agent-reports").extraClaim("pty", "agent"));
         assertThat(listedAgent.isError()).as(text(listedAgent)).isFalse();
-        assertThat(text(listedAgent)).contains("\"key\":\"ABC-1\"");
+        assertThat(text(listedAgent)).contains(SUCCESS);
 
-        assertThat(text(getIssue(token -> token.client("claude-code").extraClaim("pty", "agent")))).as("an agent from a human client")
+        assertThat(text(callTool(token -> token.client("claude-code").extraClaim("pty", "agent")))).as("an agent from a human client")
                 .contains("access_denied");
-        assertThat(text(getIssue(token -> token.client(AGENT_CLIENT)))).as("a human from an agent client").contains("access_denied");
-        assertThat(getIssue(token -> { }).isError()).as("a human from a human client").isFalse();
+        assertThat(text(callTool(token -> token.client(AGENT_CLIENT)))).as("a human from an agent client").contains("access_denied");
+        assertThat(callTool(token -> { }).isError()).as("a human from a human client").isFalse();
     }
 
     @Test
     void withoutAgentClientsEveryAgentCallIsRefusedBeforeTheBackend() {
-        McpSchema.CallToolResult agent = getIssue(token -> token.client(AGENT_CLIENT).extraClaim("pty", "agent"));
+        McpSchema.CallToolResult agent = callTool(token -> token.client(AGENT_CLIENT).extraClaim("pty", "agent"));
 
         assertThat(agent.isError()).isTrue();
         assertThat(text(agent)).contains("access_denied");
-        assertThat(BACKEND.authorizations()).isEmpty();
+        assertThat(backendRequests()).isEmpty();
     }
 
     @Test
@@ -108,7 +114,7 @@ class ToolsOnlyAndAgentsTest extends ServerTestSupport {
         GATEWAY.policyData().allowedAgentClients(AGENT_CLIENT).push();
 
         List<JsonNode> events = audit(() -> {
-            McpSchema.CallToolResult result = getIssue(token -> token.client(AGENT_CLIENT).extraClaim("pty", "delegated")
+            McpSchema.CallToolResult result = callTool(token -> token.client(AGENT_CLIENT).extraClaim("pty", "delegated")
                     .extraClaim("act", Map.of("sub", AGENT_SUB, "azp", AGENT_CLIENT)));
             assertThat(result.isError()).as(text(result)).isFalse();
         });
@@ -123,12 +129,12 @@ class ToolsOnlyAndAgentsTest extends ServerTestSupport {
     void theAuditEventOfAnAgentNamesThePrincipalTypeAndOfAHumanDoesNot() {
         GATEWAY.policyData().allowedAgentClients(AGENT_CLIENT).push();
 
-        JsonNode agent = toolCall(audit(() -> getIssue(token -> token.client(AGENT_CLIENT).extraClaim("pty", "agent"))));
+        JsonNode agent = toolCall(audit(() -> callTool(token -> token.client(AGENT_CLIENT).extraClaim("pty", "agent"))));
         assertThat(agent.path("principalType").asString()).isEqualTo("agent");
         assertThat(agent.has("actorSub")).isFalse();
         assertThat(agent.has("actorClient")).isFalse();
 
-        JsonNode human = toolCall(audit(() -> getIssue(token -> { })));
+        JsonNode human = toolCall(audit(() -> callTool(token -> { })));
         assertThat(human.has("principalType")).isFalse();
         assertThat(human.has("actorSub")).isFalse();
     }
@@ -136,42 +142,50 @@ class ToolsOnlyAndAgentsTest extends ServerTestSupport {
     @Test
     void aTokenWhosePrincipalClaimsContradictEachOtherIs401() throws Exception {
         String call = """
-                {"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"get_issue","arguments":{"issueKey":"%s"}}}"""
-                .formatted("ABC-1");
+                {"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"%s","arguments":%s}}"""
+                .formatted(TOOL, ARGUMENTS_JSON);
         Map<String, TestGateway.Token> refused = Map.of(
-                "pty user", editorToken().extraClaim("pty", "user"),
-                "delegated without act", editorToken().extraClaim("pty", "delegated"),
-                "agent with act", editorToken().extraClaim("pty", "agent").extraClaim("act", Map.of("sub", AGENT_SUB, "azp", AGENT_CLIENT)),
-                "act without pty", editorToken().extraClaim("act", Map.of("sub", AGENT_SUB, "azp", AGENT_CLIENT)));
+                "pty user", callerToken().extraClaim("pty", "user"),
+                "delegated without act", callerToken().extraClaim("pty", "delegated"),
+                "agent with act", callerToken().extraClaim("pty", "agent").extraClaim("act", Map.of("sub", AGENT_SUB, "azp", AGENT_CLIENT)),
+                "act without pty", callerToken().extraClaim("act", Map.of("sub", AGENT_SUB, "azp", AGENT_CLIENT)));
         String session = session();
         for (Map.Entry<String, TestGateway.Token> token : refused.entrySet()) {
-            Map<String, String> headers = new java.util.LinkedHashMap<>(token.getValue().tool("get_issue").mint().headers());
-            headers.put("X-MCP-Credential", PAT);
-            headers.put("X-MCP-Credential-Type", "user-secret");
+            Map<String, String> headers = new java.util.LinkedHashMap<>(token.getValue().tool(TOOL).mint().headers());
+            headers.put("X-MCP-Credential", CREDENTIAL);
+            headers.put("X-MCP-Credential-Type", CREDENTIAL_TYPE_HEADER);
 
             assertThat(post(call, headers, session).statusCode()).as(token.getKey()).isEqualTo(401);
         }
-        assertThat(BACKEND.authorizations()).isEmpty();
+        assertThat(backendRequests()).isEmpty();
 
-        Map<String, String> control = new java.util.LinkedHashMap<>(editorToken().tool("get_issue").mint().headers());
-        control.put("X-MCP-Credential", PAT);
-        control.put("X-MCP-Credential-Type", "user-secret");
+        Map<String, String> control = new java.util.LinkedHashMap<>(callerToken().tool(TOOL).mint().headers());
+        control.put("X-MCP-Credential", CREDENTIAL);
+        control.put("X-MCP-Credential-Type", CREDENTIAL_TYPE_HEADER);
         assertThat(post(call, control, session).statusCode()).as("the same token without pty and act").isEqualTo(200);
     }
 
-    private static TestGateway.Token editorToken() {
+    private static TestGateway.Token callerToken() {
         TestGateway.Token token = GATEWAY.user();
-        editor(token);
+        caller(token);
         return token;
     }
 
-    private McpSchema.CallToolResult getIssue(Consumer<TestGateway.Token> principal) {
+    private static void caller(TestGateway.Token token) {
+        editor(token);
+    }
+
+    private McpSchema.CallToolResult callTool(Consumer<TestGateway.Token> principal) {
         try (McpSyncClient client = clientWithToken(token -> {
-            editor(token);
+            caller(token);
             principal.accept(token);
-        }, PAT)) {
-            return call(client, "get_issue", Map.of("issueKey", "ABC-1"));
+        }, CREDENTIAL)) {
+            return call(client, TOOL, ARGUMENTS);
         }
+    }
+
+    private static List<?> backendRequests() {
+        return BACKEND.authorizations();
     }
 
     private static JsonNode toolCall(List<JsonNode> events) {
