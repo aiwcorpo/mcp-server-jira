@@ -7,6 +7,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import org.junit.jupiter.api.Test;
+import pl.aiwcorpo.mcp.cedar.entities.Caller;
 import pl.aiwcorpo.mcp.cedar.entities.ResolvedResource;
 import pl.aiwcorpo.mcp.platform.test.PolicyDecisions;
 import pl.aiwcorpo.mcp.platform.test.PolicyDecisions.Decision;
@@ -46,6 +47,25 @@ class JiraPolicyDecisionsTest {
         policies.assertAllowed(PolicyDecisions.caller(READ), "read", issue("ABC-1", "ABC", "Software"));
         policies.assertAllowed(PolicyDecisions.caller(READ), "read", issue("DEF-1", "DEF", "Software"));
         policies.assertAllowed(PolicyDecisions.caller(READ), "read", project("DEF", ""));
+    }
+
+    @Test
+    void anAgentIsDecidedOnlyFromAnAgentClientAndAPolicyCanForbidAgents() {
+        Caller agent = Caller.of("3b0f6c52-8f3e-4f0e-b6a2-5d5a1f0e9c11", "service-account-agent-reports", List.of(READ), "agent-reports")
+                .withPrincipalType("agent");
+        Caller agentFromHumanClient = Caller.of("3b0f6c52-8f3e-4f0e-b6a2-5d5a1f0e9c11", "service-account-agent-reports", List.of(READ), "claude-code")
+                .withPrincipalType("agent");
+        ResolvedResource issue = issue("ABC-1", "ABC", "Software");
+        PolicyDecisions listed = PolicyDecisions.fromResources().allowedAgentClients("agent-reports");
+
+        listed.assertAllowed(agent, "read", issue);
+        assertThat(listed.decide(agentFromHumanClient, "read", issue).errors()).anyMatch(error -> error.contains("not allowed by the policy data"));
+        PolicyDecisions.fromResources().assertDenied(agent, "read", issue);
+
+        PolicyDecisions noAgents = PolicyDecisions.fromResources().allowedAgentClients("agent-reports").override("override-no-agents",
+                "forbid (principal, action == Jira::Action::\"read\", resource) when { context has principalType && context.principalType == \"agent\" };");
+        assertThat(noAgents.decide(agent, "read", issue).determiningPolicies()).containsExactly("override-no-agents");
+        noAgents.assertAllowed(PolicyDecisions.caller(READ), "read", issue);
     }
 
     @Test
